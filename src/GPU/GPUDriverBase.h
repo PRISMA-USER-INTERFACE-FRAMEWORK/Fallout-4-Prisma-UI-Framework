@@ -57,7 +57,7 @@ public:
     static constexpr std::size_t kMaxOperations = 4096;
 
     static constexpr std::size_t kMaxNonTexturePayloadBytes = 64u * 1024u * 1024u;
-    static constexpr std::size_t kMaxTexturePayloadBytes = 256u * 1024u * 1024u;
+    static constexpr std::size_t kMaxTexturePayloadBytes = 320u * 1024u * 1024u;
     static constexpr std::size_t kMaxPayloadBytes =
         kMaxTexturePayloadBytes + kMaxNonTexturePayloadBytes;
 
