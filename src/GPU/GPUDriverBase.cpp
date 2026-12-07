@@ -247,7 +247,7 @@ void GPUDriverBase::ExecuteGeneration()
     }
     std::size_t lastSuccessfulOperation = std::size_t(-1);
     for (std::size_t operationIndex = 0; operationIndex < generation.operations.size(); ++operationIndex) {
-        const auto& operation = generation.operations[operationIndex];
+        auto& operation = generation.operations[operationIndex];
         OnGenerationOperationBegin(operationIndex, operation);
         if (operation.epoch != generation.epoch) {
             OnGenerationOperationFailure(generation, operationIndex, lastSuccessfulOperation, &operation,

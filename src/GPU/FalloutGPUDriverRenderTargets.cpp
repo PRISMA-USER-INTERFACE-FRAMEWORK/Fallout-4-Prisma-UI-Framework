@@ -4,6 +4,38 @@
 
 namespace PrismaUI::GPU {
 
+    void FalloutGPUDriver::MarkRenderTargetDirtyLocked(RenderTargetEntry& entry, std::uint32_t renderBufferId) {
+        if (entry.dirty) return;
+        entry.dirty = true;
+        dirtyRenderTargetIds_.insert(renderBufferId);
+        dirtyRenderTargetByTexture_.emplace(entry.textureId, renderBufferId);
+        dirtyRenderTargetCount_.store(dirtyRenderTargetIds_.size(), std::memory_order_relaxed);
+    }
+
+    void FalloutGPUDriver::ClearRenderTargetDirtyLocked(RenderTargetEntry& entry, std::uint32_t renderBufferId) {
+        if (!entry.dirty) return;
+        entry.dirty = false;
+        dirtyRenderTargetIds_.erase(renderBufferId);
+        const auto byTex = dirtyRenderTargetByTexture_.find(entry.textureId);
+        if (byTex != dirtyRenderTargetByTexture_.end() && byTex->second == renderBufferId) {
+            dirtyRenderTargetByTexture_.erase(byTex);
+            for (const auto dirtyId : dirtyRenderTargetIds_) {
+                const auto dirtyIt = renderTargets_.find(dirtyId);
+                if (dirtyIt != renderTargets_.end() && dirtyIt->second.textureId == entry.textureId) {
+                    dirtyRenderTargetByTexture_.emplace(entry.textureId, dirtyId);
+                    break;
+                }
+            }
+        }
+        dirtyRenderTargetCount_.store(dirtyRenderTargetIds_.size(), std::memory_order_relaxed);
+    }
+
+    void FalloutGPUDriver::ClearAllDirtyRenderTargetsLocked() noexcept {
+        dirtyRenderTargetIds_.clear();
+        dirtyRenderTargetByTexture_.clear();
+        dirtyRenderTargetCount_.store(0, std::memory_order_relaxed);
+    }
+
     Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> FalloutGPUDriver::AcquireTextureSRV(
         std::uint32_t textureId) const {
         std::lock_guard lock{resourcesMutex_};
@@ -100,34 +132,42 @@ namespace PrismaUI::GPU {
         immediate->RSSetViewports(1, &viewport);
         constexpr float clear[4] = {0.0F, 0.0F, 0.0F, 0.0F};
         immediate->ClearRenderTargetView(rtv.Get(), clear);
+        boundState_ = {};
         std::lock_guard lock{resourcesMutex_};
         const auto it = renderTargets_.find(renderBufferId);
-        if (it != renderTargets_.end() && it->second.rtv.Get() == rtv.Get()) it->second.dirty = true;
+        if (it != renderTargets_.end() && it->second.rtv.Get() == rtv.Get()) {
+            MarkRenderTargetDirtyLocked(it->second, renderBufferId);
+        }
         return true;
     }
 
     bool FalloutGPUDriver::ResolveRenderBufferForTexture(std::uint32_t textureId) {
-        if (!context_ || !context_->Ready() || textureId == 0) return true;
+        if (!context_ || !context_->Ready() || textureId == 0 ||
+            dirtyRenderTargetCount_.load(std::memory_order_relaxed) == 0)
+            return true;
 
         Microsoft::WRL::ComPtr<ID3D11Texture2D> destination;
         Microsoft::WRL::ComPtr<ID3D11Texture2D> multisample;
         std::uint32_t renderBufferId = 0;
         {
             std::lock_guard lock{resourcesMutex_};
-            for (const auto& [id, target] : renderTargets_) {
-                if (target.textureId != textureId || !target.dirty) continue;
-                const auto texture = textures_.find(textureId);
-                if (target.epoch != resourceEpoch_ || texture == textures_.end() ||
-                    texture->second.epoch != resourceEpoch_ || !texture->second.texture ||
-                    !target.multisampleTexture)
-                {
-                    SetOperationFailure("resolve-resource-invalid");
-                    return false;
+            const auto dirtyIt = dirtyRenderTargetByTexture_.find(textureId);
+            if (dirtyIt != dirtyRenderTargetByTexture_.end()) {
+                const auto rbId = dirtyIt->second;
+                const auto targetIt = renderTargets_.find(rbId);
+                if (targetIt != renderTargets_.end() && targetIt->second.textureId == textureId &&
+                    targetIt->second.dirty) {
+                    const auto texture = textures_.find(textureId);
+                    if (targetIt->second.epoch != resourceEpoch_ || texture == textures_.end() ||
+                        texture->second.epoch != resourceEpoch_ || !texture->second.texture ||
+                        !targetIt->second.multisampleTexture) {
+                        SetOperationFailure("resolve-resource-invalid");
+                        return false;
+                    }
+                    renderBufferId = rbId;
+                    destination = texture->second.texture;
+                    multisample = targetIt->second.multisampleTexture;
                 }
-                renderBufferId = id;
-                destination = texture->second.texture;
-                multisample = target.multisampleTexture;
-                break;
             }
         }
         if (!renderBufferId) return true;
@@ -139,6 +179,7 @@ namespace PrismaUI::GPU {
         }
         MarkBreadcrumb(AcceleratedBreadcrumbOperation::ResolveRenderBuffer);
         immediate->OMSetRenderTargets(0, nullptr, nullptr);
+        boundState_.rtv = nullptr;
         MarkBreadcrumb(AcceleratedBreadcrumbOperation::ResolveRenderBuffer);
         immediate->ResolveSubresource(destination.Get(), 0, multisample.Get(), 0, DXGI_FORMAT_B8G8R8A8_UNORM);
 
@@ -146,7 +187,7 @@ namespace PrismaUI::GPU {
         const auto it = renderTargets_.find(renderBufferId);
         if (it != renderTargets_.end() && it->second.textureId == textureId &&
             it->second.multisampleTexture.Get() == multisample.Get()) {
-            it->second.dirty = false;
+            ClearRenderTargetDirtyLocked(it->second, renderBufferId);
         }
         return true;
     }
@@ -156,6 +197,7 @@ namespace PrismaUI::GPU {
             SetOperationFailure("resolve-context-unavailable");
             return false;
         }
+        if (dirtyRenderTargetCount_.load(std::memory_order_relaxed) == 0) return true;
 
         struct PendingResolve {
             std::uint32_t renderBufferId = 0;
@@ -166,7 +208,11 @@ namespace PrismaUI::GPU {
         std::vector<PendingResolve> pending;
         {
             std::lock_guard lock{resourcesMutex_};
-            for (const auto& [id, target] : renderTargets_) {
+            pending.reserve(dirtyRenderTargetIds_.size());
+            for (const auto id : dirtyRenderTargetIds_) {
+                const auto targetIt = renderTargets_.find(id);
+                if (targetIt == renderTargets_.end()) continue;
+                const auto& target = targetIt->second;
                 if (target.epoch != resourceEpoch_ || !target.dirty || !target.multisampleTexture) continue;
                 const auto texture = textures_.find(target.textureId);
                 if (texture == textures_.end()) {
@@ -193,6 +239,7 @@ namespace PrismaUI::GPU {
         }
         MarkBreadcrumb(AcceleratedBreadcrumbOperation::ResolveRenderBuffer);
         immediate->OMSetRenderTargets(0, nullptr, nullptr);
+        boundState_.rtv = nullptr;
         for (const auto& resolve : pending) {
             MarkBreadcrumb(AcceleratedBreadcrumbOperation::ResolveRenderBuffer);
             immediate->ResolveSubresource(resolve.destination.Get(), 0, resolve.multisample.Get(), 0,
@@ -204,7 +251,7 @@ namespace PrismaUI::GPU {
             const auto it = renderTargets_.find(resolve.renderBufferId);
             if (it != renderTargets_.end() && it->second.textureId == resolve.textureId &&
                 it->second.multisampleTexture.Get() == resolve.multisample.Get()) {
-                it->second.dirty = false;
+                ClearRenderTargetDirtyLocked(it->second, resolve.renderBufferId);
             }
         }
         return true;

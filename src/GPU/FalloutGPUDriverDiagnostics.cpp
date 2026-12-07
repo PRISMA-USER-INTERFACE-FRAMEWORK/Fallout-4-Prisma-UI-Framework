@@ -277,6 +277,7 @@ namespace PrismaUI::GPU {
         provenanceRejected_ = false;
         MarkBreadcrumb(AcceleratedBreadcrumbOperation::CaptureImmediateState);
         PrismaUI::ScopedD3D11State stateGuard{context_->Context()};
+        boundState_ = {};
         MarkBreadcrumb(AcceleratedBreadcrumbOperation::ExecuteGeneration);
         ExecuteGeneration();
         if (HasCommandTransportFailed()) {

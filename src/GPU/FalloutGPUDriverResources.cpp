@@ -12,7 +12,7 @@ namespace PrismaUI::GPU {
 
     }
 
-    bool FalloutGPUDriver::ExecuteCreateTexture(const AcceleratedGenerationOperation& operation) {
+    bool FalloutGPUDriver::ExecuteCreateTexture(AcceleratedGenerationOperation& operation) {
         if (externalTextures_ && externalTextures_->Contains(operation.id)) {
             SetOperationFailure("create-texture-external-id-collision");
             return false;
@@ -114,12 +114,12 @@ namespace PrismaUI::GPU {
         entry.dynamic = !operation.renderTarget;
         entry.epoch = resourceEpoch_;
         entry.rowBytes = operation.rowBytes;
-        if (entry.dynamic) entry.pixels = operation.bytes;
+        if (entry.dynamic) entry.pixels = std::move(operation.bytes);
         textures_.emplace(operation.id, std::move(entry));
         return true;
     }
 
-    bool FalloutGPUDriver::ExecuteUpdateTexture(const AcceleratedGenerationOperation& operation) {
+    bool FalloutGPUDriver::ExecuteUpdateTexture(AcceleratedGenerationOperation& operation) {
         if (externalTextures_ && externalTextures_->Contains(operation.id)) return true;
         if (!context_ || !context_->Ready() || operation.id == 0 || operation.width == 0 || operation.height == 0) {
             SetOperationFailure("update-texture-invalid-metadata");
@@ -180,7 +180,7 @@ namespace PrismaUI::GPU {
                 SetOperationFailure("update-texture-changed-before-commit");
                 return false;
             }
-            it->second.pixels = operation.bytes;
+            it->second.pixels = std::move(operation.bytes);
             it->second.rowBytes = operation.rowBytes;
         }
         return true;
@@ -203,6 +203,12 @@ namespace PrismaUI::GPU {
                 texture->second.destroyPending = true;
                 return true;
             }
+        if (const auto* srv = texture->second.srv.Get();
+            srv && (boundState_.srv0 == srv || boundState_.srv1 == srv)) {
+            boundState_.srvsBound = false;
+            boundState_.srv0 = nullptr;
+            boundState_.srv1 = nullptr;
+        }
         textures_.erase(texture);
         return true;
     }
@@ -315,13 +321,23 @@ namespace PrismaUI::GPU {
             return false;
         }
         const auto textureId = target->second.textureId;
+        if (boundState_.rtv == target->second.rtv.Get()) boundState_.rtv = nullptr;
+        ClearRenderTargetDirtyLocked(target->second, operation.id);
         renderTargets_.erase(target);
         const auto texture = textures_.find(textureId);
         if (texture != textures_.end() && texture->second.destroyPending) {
             const auto stillReferenced = std::any_of(
                 renderTargets_.begin(), renderTargets_.end(),
                 [textureId](const auto& entry) { return entry.second.textureId == textureId; });
-            if (!stillReferenced) textures_.erase(texture);
+            if (!stillReferenced) {
+                if (const auto* srv = texture->second.srv.Get();
+                    srv && (boundState_.srv0 == srv || boundState_.srv1 == srv)) {
+                    boundState_.srvsBound = false;
+                    boundState_.srv0 = nullptr;
+                    boundState_.srv1 = nullptr;
+                }
+                textures_.erase(texture);
+            }
         }
         return true;
     }
@@ -334,6 +350,7 @@ namespace PrismaUI::GPU {
         ResetPipelineForEpoch();
         if (externalTextures_) externalTextures_->ReleaseViews();
         std::lock_guard lock{resourcesMutex_};
+        ClearAllDirtyRenderTargetsLocked();
 
         for (auto& [_, entry] : textures_) {
             entry.texture.Reset();

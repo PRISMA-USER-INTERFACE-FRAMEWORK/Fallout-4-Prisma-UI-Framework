@@ -4,7 +4,7 @@
 
 namespace PrismaUI::GPU {
 
-    bool FalloutGPUDriver::ExecuteCreateGeometry(const AcceleratedGenerationOperation& operation) {
+    bool FalloutGPUDriver::ExecuteCreateGeometry(AcceleratedGenerationOperation& operation) {
         if (!context_ || !context_->Ready() || operation.id == 0 || operation.bytes.empty() ||
             operation.secondaryBytes.empty() || operation.bytes.size() > UINT_MAX ||
             operation.secondaryBytes.size() > UINT_MAX || operation.secondaryBytes.size() % sizeof(ultralight::IndexType) != 0 ||
@@ -68,13 +68,13 @@ namespace PrismaUI::GPU {
         entry.vertexSize = entry.vertexCapacity;
         entry.indexSize = entry.indexCapacity;
         entry.epoch = resourceEpoch_;
-        entry.vertexBytes = operation.bytes;
-        entry.indexBytes = operation.secondaryBytes;
+        entry.vertexBytes = std::move(operation.bytes);
+        entry.indexBytes = std::move(operation.secondaryBytes);
         geometry_.emplace(operation.id, std::move(entry));
         return true;
     }
 
-    bool FalloutGPUDriver::ExecuteUpdateGeometry(const AcceleratedGenerationOperation& operation) {
+    bool FalloutGPUDriver::ExecuteUpdateGeometry(AcceleratedGenerationOperation& operation) {
         if (!context_ || !context_->Ready() || operation.id == 0 || operation.bytes.empty() ||
             operation.secondaryBytes.empty() || operation.bytes.size() > UINT_MAX ||
             operation.secondaryBytes.size() > UINT_MAX || operation.secondaryBytes.size() % sizeof(ultralight::IndexType) != 0 ||
@@ -108,8 +108,6 @@ namespace PrismaUI::GPU {
         }
         if (operation.bytes.size() > vertexCapacity || operation.secondaryBytes.size() > indexCapacity ||
             requestedFormat != storedFormat) {
-            AcceleratedGenerationOperation replacement = operation;
-            replacement.type = AcceleratedGenerationOperationType::CreateGeometry;
             std::lock_guard lock{resourcesMutex_};
             if (!geometry_.contains(operation.id)) {
                 SetOperationFailure("update-geometry-missing-before-replacement");
@@ -117,10 +115,10 @@ namespace PrismaUI::GPU {
             }
             D3D11_BUFFER_DESC vertexDesc{};
             vertexDesc.Usage = D3D11_USAGE_DYNAMIC;
-            vertexDesc.ByteWidth = static_cast<UINT>(replacement.bytes.size());
+            vertexDesc.ByteWidth = static_cast<UINT>(operation.bytes.size());
             vertexDesc.BindFlags = D3D11_BIND_VERTEX_BUFFER;
             vertexDesc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
-            D3D11_SUBRESOURCE_DATA vertexData{replacement.bytes.data(), 0, 0};
+            D3D11_SUBRESOURCE_DATA vertexData{operation.bytes.data(), 0, 0};
             Microsoft::WRL::ComPtr<ID3D11Buffer> replacementVertex;
             const auto vertexResult = context_->Device()->CreateBuffer(
                 &vertexDesc, &vertexData, replacementVertex.GetAddressOf());
@@ -134,10 +132,10 @@ namespace PrismaUI::GPU {
             }
             D3D11_BUFFER_DESC indexDesc{};
             indexDesc.Usage = D3D11_USAGE_DYNAMIC;
-            indexDesc.ByteWidth = static_cast<UINT>(replacement.secondaryBytes.size());
+            indexDesc.ByteWidth = static_cast<UINT>(operation.secondaryBytes.size());
             indexDesc.BindFlags = D3D11_BIND_INDEX_BUFFER;
             indexDesc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
-            D3D11_SUBRESOURCE_DATA indexData{replacement.secondaryBytes.data(), 0, 0};
+            D3D11_SUBRESOURCE_DATA indexData{operation.secondaryBytes.data(), 0, 0};
             Microsoft::WRL::ComPtr<ID3D11Buffer> replacementIndex;
             const auto indexResult = context_->Device()->CreateBuffer(
                 &indexDesc, &indexData, replacementIndex.GetAddressOf());
@@ -150,16 +148,23 @@ namespace PrismaUI::GPU {
                 return false;
             }
             auto& entry = geometry_[operation.id];
+            if (boundState_.vertexBuffer == entry.vertexBuffer.Get()) {
+                boundState_.vertexBuffer = nullptr;
+                boundState_.vertexStride = 0;
+            }
+            if (boundState_.indexBuffer == entry.indexBuffer.Get()) {
+                boundState_.indexBuffer = nullptr;
+            }
             entry.format = requestedFormat;
             entry.vertexBuffer = std::move(replacementVertex);
             entry.indexBuffer = std::move(replacementIndex);
-            entry.vertexCapacity = static_cast<std::uint32_t>(replacement.bytes.size());
-            entry.indexCapacity = static_cast<std::uint32_t>(replacement.secondaryBytes.size());
+            entry.vertexCapacity = static_cast<std::uint32_t>(operation.bytes.size());
+            entry.indexCapacity = static_cast<std::uint32_t>(operation.secondaryBytes.size());
             entry.vertexSize = entry.vertexCapacity;
             entry.indexSize = entry.indexCapacity;
             entry.epoch = resourceEpoch_;
-            entry.vertexBytes = replacement.bytes;
-            entry.indexBytes = replacement.secondaryBytes;
+            entry.vertexBytes = std::move(operation.bytes);
+            entry.indexBytes = std::move(operation.secondaryBytes);
             return true;
         }
 
@@ -195,8 +200,8 @@ namespace PrismaUI::GPU {
         }
         it->second.vertexSize = static_cast<std::uint32_t>(operation.bytes.size());
         it->second.indexSize = static_cast<std::uint32_t>(operation.secondaryBytes.size());
-        it->second.vertexBytes = operation.bytes;
-        it->second.indexBytes = operation.secondaryBytes;
+        it->second.vertexBytes = std::move(operation.bytes);
+        it->second.indexBytes = std::move(operation.secondaryBytes);
         return true;
     }
 
@@ -206,10 +211,19 @@ namespace PrismaUI::GPU {
             return false;
         }
         std::lock_guard lock{resourcesMutex_};
-        if (geometry_.erase(operation.id) == 0) {
+        const auto it = geometry_.find(operation.id);
+        if (it == geometry_.end()) {
             SetOperationFailure("destroy-geometry-missing");
             return false;
         }
+        if (boundState_.vertexBuffer == it->second.vertexBuffer.Get()) {
+            boundState_.vertexBuffer = nullptr;
+            boundState_.vertexStride = 0;
+        }
+        if (boundState_.indexBuffer == it->second.indexBuffer.Get()) {
+            boundState_.indexBuffer = nullptr;
+        }
+        geometry_.erase(it);
         return true;
     }
 

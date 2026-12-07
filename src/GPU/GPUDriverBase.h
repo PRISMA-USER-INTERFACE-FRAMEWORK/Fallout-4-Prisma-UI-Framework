@@ -315,7 +315,7 @@ protected:
     virtual void OnGenerationOperationFailure(const AcceleratedCommandGeneration&, std::size_t, std::size_t,
                                               const AcceleratedGenerationOperation*, const char*) {}
 
-    [[nodiscard]] virtual bool ExecuteResourceOperation(const AcceleratedGenerationOperation&) { return false; }
+    [[nodiscard]] virtual bool ExecuteResourceOperation(AcceleratedGenerationOperation&) { return false; }
 
     [[nodiscard]] virtual bool ClearRenderBufferCommand(std::uint32_t renderBufferId) = 0;
     [[nodiscard]] virtual bool DrawGeometryCommand(std::uint32_t geometryId, std::uint32_t indicesCount,

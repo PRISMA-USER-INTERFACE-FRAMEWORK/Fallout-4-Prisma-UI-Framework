@@ -3,10 +3,13 @@
 #include <d3d11.h>
 #include <wrl/client.h>
 
+#include <atomic>
 #include <cstdint>
 #include <map>
 #include <mutex>
 #include <set>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "FalloutD3DContext.h"
@@ -171,7 +174,7 @@ namespace PrismaUI::GPU {
         [[nodiscard]] bool DrawGeometryCommand(std::uint32_t geometryId, std::uint32_t indicesCount,
                                                std::uint32_t indicesOffset,
                                                const ultralight::GPUState& state) override;
-        [[nodiscard]] bool ExecuteResourceOperation(const AcceleratedGenerationOperation& operation) override;
+        [[nodiscard]] bool ExecuteResourceOperation(AcceleratedGenerationOperation& operation) override;
 
     private:
         void OnGenerationOperationBegin(std::size_t operationIndex,
@@ -232,14 +235,18 @@ namespace PrismaUI::GPU {
         [[nodiscard]] Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> AcquireExternalTextureSRV(
             std::uint32_t textureId);
         bool ResolveDirtyRenderBuffers();
-        bool ExecuteCreateTexture(const AcceleratedGenerationOperation& operation);
-        bool ExecuteUpdateTexture(const AcceleratedGenerationOperation& operation);
+        bool ExecuteCreateTexture(AcceleratedGenerationOperation& operation);
+        bool ExecuteUpdateTexture(AcceleratedGenerationOperation& operation);
         bool ExecuteDestroyTexture(const AcceleratedGenerationOperation& operation);
         bool ExecuteCreateRenderBuffer(const AcceleratedGenerationOperation& operation);
         bool ExecuteDestroyRenderBuffer(const AcceleratedGenerationOperation& operation);
-        bool ExecuteCreateGeometry(const AcceleratedGenerationOperation& operation);
-        bool ExecuteUpdateGeometry(const AcceleratedGenerationOperation& operation);
+        bool ExecuteCreateGeometry(AcceleratedGenerationOperation& operation);
+        bool ExecuteUpdateGeometry(AcceleratedGenerationOperation& operation);
         bool ExecuteDestroyGeometry(const AcceleratedGenerationOperation& operation);
+
+        void MarkRenderTargetDirtyLocked(RenderTargetEntry& entry, std::uint32_t renderBufferId);
+        void ClearRenderTargetDirtyLocked(RenderTargetEntry& entry, std::uint32_t renderBufferId);
+        void ClearAllDirtyRenderTargetsLocked() noexcept;
 
         DrainResult DrainInner();
         DrainResult SehGuardedDrain() noexcept;
@@ -253,6 +260,9 @@ namespace PrismaUI::GPU {
         std::map<std::uint32_t, RenderTargetEntry> renderTargets_;
         std::map<std::uint32_t, GeometryEntry> geometry_;
         std::set<std::uint32_t> staleExternalTextureIds_;
+        std::unordered_set<std::uint32_t> dirtyRenderTargetIds_;
+        std::unordered_map<std::uint32_t, std::uint32_t> dirtyRenderTargetByTexture_;
+        std::atomic<std::size_t> dirtyRenderTargetCount_{0};
 
         bool pipelineReady_ = false;
         Microsoft::WRL::ComPtr<ID3D11VertexShader> fillVS_;
@@ -261,7 +271,30 @@ namespace PrismaUI::GPU {
         Microsoft::WRL::ComPtr<ID3D11PixelShader> fillPathPS_;
         Microsoft::WRL::ComPtr<ID3D11InputLayout> fillLayout_;
         Microsoft::WRL::ComPtr<ID3D11InputLayout> fillPathLayout_;
+        struct ActivePipelineState {
+            ID3D11RenderTargetView* rtv = nullptr;
+            float viewportWidth = -1.0F;
+            float viewportHeight = -1.0F;
+            ID3D11Buffer* constantBuffer = nullptr;
+            ID3D11Buffer* vertexBuffer = nullptr;
+            UINT vertexStride = 0;
+            ID3D11Buffer* indexBuffer = nullptr;
+            bool topologyBound = false;
+            ID3D11InputLayout* inputLayout = nullptr;
+            ID3D11SamplerState* sampler = nullptr;
+            ID3D11VertexShader* vs = nullptr;
+            ID3D11PixelShader* ps = nullptr;
+            int blendEnabled = -1;
+            int scissorEnabled = -1;
+            bool scissorRectValid = false;
+            D3D11_RECT scissorRect{};
+            ID3D11ShaderResourceView* srv0 = nullptr;
+            ID3D11ShaderResourceView* srv1 = nullptr;
+            bool srvsBound = false;
+        };
+
         Microsoft::WRL::ComPtr<ID3D11Buffer> constantBuffer_;
+        ActivePipelineState boundState_{};
         AcceleratedBreadcrumb activeBreadcrumb_{};
         AcceleratedAvEvidence evidence_{};
         AcceleratedAvEvidence capturedEvidence_{};

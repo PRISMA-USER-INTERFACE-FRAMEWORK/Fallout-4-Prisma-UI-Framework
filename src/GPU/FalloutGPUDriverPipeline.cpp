@@ -12,6 +12,7 @@ namespace PrismaUI::GPU {
 
     void FalloutGPUDriver::ResetPipelineForEpoch() noexcept {
         pipelineReady_ = false;
+        boundState_ = {};
         fillVS_.Reset();
         fillPS_.Reset();
         fillPathVS_.Reset();
@@ -125,6 +126,9 @@ namespace PrismaUI::GPU {
         ultralight::VertexBufferFormat format{};
         std::uint32_t indexSize = 0;
         std::uint32_t targetTextureId = 0;
+        bool needResolve0 = false;
+        bool needResolve1 = false;
+        bool targetAlreadyDirty = false;
         {
             std::lock_guard lock{resourcesMutex_};
             const auto target = renderTargets_.find(state.render_buffer_id);
@@ -142,6 +146,9 @@ namespace PrismaUI::GPU {
             }
             rtv = target->second.rtv;
             targetTextureId = target->second.textureId;
+            targetAlreadyDirty = target->second.dirty;
+            needResolve0 = state.texture_1_id != 0 && dirtyRenderTargetByTexture_.contains(state.texture_1_id);
+            needResolve1 = state.texture_2_id != 0 && dirtyRenderTargetByTexture_.contains(state.texture_2_id);
 
             const auto geo = geometry_.find(geometryId);
             if (geo == geometry_.end()) {
@@ -305,8 +312,8 @@ namespace PrismaUI::GPU {
             return false;
         }
 
-        if (!ResolveRenderBufferForTexture(state.texture_1_id) ||
-            !ResolveRenderBufferForTexture(state.texture_2_id)) {
+        if ((needResolve0 && !ResolveRenderBufferForTexture(state.texture_1_id)) ||
+            (needResolve1 && !ResolveRenderBufferForTexture(state.texture_2_id))) {
             SetOperationFailure("render-buffer-resolve");
             return false;
         }
@@ -323,73 +330,137 @@ namespace PrismaUI::GPU {
         MarkBreadcrumb(AcceleratedBreadcrumbOperation::UnmapConstantBuffer);
         drawContext->Unmap(constantBuffer_.Get(), 0);
 
-        ID3D11ShaderResourceView* const nullSrvs[3] = {nullptr, nullptr, nullptr};
-        MarkBreadcrumb(AcceleratedBreadcrumbOperation::ClearPixelShaderResources);
-        drawContext->PSSetShaderResources(0, 3, nullSrvs);
         ID3D11RenderTargetView* rtvRaw = rtv.Get();
-        MarkBreadcrumb(AcceleratedBreadcrumbOperation::SetRenderTargets);
-        drawContext->OMSetRenderTargets(1, &rtvRaw, nullptr);
+        if (rtvRaw != boundState_.rtv) {
+            ID3D11ShaderResourceView* const nullSrvs[3] = {nullptr, nullptr, nullptr};
+            MarkBreadcrumb(AcceleratedBreadcrumbOperation::ClearPixelShaderResources);
+            drawContext->PSSetShaderResources(0, 3, nullSrvs);
+            boundState_.srvsBound = false;
+            boundState_.srv0 = nullptr;
+            boundState_.srv1 = nullptr;
+            MarkBreadcrumb(AcceleratedBreadcrumbOperation::SetRenderTargets);
+            drawContext->OMSetRenderTargets(1, &rtvRaw, nullptr);
+            boundState_.rtv = rtvRaw;
+        }
 
-        D3D11_VIEWPORT viewport{};
-        viewport.Width = static_cast<float>(state.viewport_width);
-        viewport.Height = static_cast<float>(state.viewport_height);
-        viewport.MinDepth = 0.0F;
-        viewport.MaxDepth = 1.0F;
-        MarkBreadcrumb(AcceleratedBreadcrumbOperation::SetViewports);
-        drawContext->RSSetViewports(1, &viewport);
+        const float vpWidth = static_cast<float>(state.viewport_width);
+        const float vpHeight = static_cast<float>(state.viewport_height);
+        if (vpWidth != boundState_.viewportWidth || vpHeight != boundState_.viewportHeight) {
+            D3D11_VIEWPORT viewport{};
+            viewport.Width = vpWidth;
+            viewport.Height = vpHeight;
+            viewport.MinDepth = 0.0F;
+            viewport.MaxDepth = 1.0F;
+            MarkBreadcrumb(AcceleratedBreadcrumbOperation::SetViewports);
+            drawContext->RSSetViewports(1, &viewport);
+            boundState_.viewportWidth = vpWidth;
+            boundState_.viewportHeight = vpHeight;
+        }
 
-        ID3D11ShaderResourceView* const srvs[3] = {srv0.Get(), srv1.Get(), nullptr};
-        MarkBreadcrumb(AcceleratedBreadcrumbOperation::SetPixelShaderResources);
-        drawContext->PSSetShaderResources(0, 3, srvs);
+        if (!boundState_.srvsBound || srv0.Get() != boundState_.srv0 || srv1.Get() != boundState_.srv1) {
+            ID3D11ShaderResourceView* const srvs[3] = {srv0.Get(), srv1.Get(), nullptr};
+            MarkBreadcrumb(AcceleratedBreadcrumbOperation::SetPixelShaderResources);
+            drawContext->PSSetShaderResources(0, 3, srvs);
+            boundState_.srv0 = srv0.Get();
+            boundState_.srv1 = srv1.Get();
+            boundState_.srvsBound = true;
+        }
 
         ID3D11Buffer* cb = constantBuffer_.Get();
-        MarkBreadcrumb(AcceleratedBreadcrumbOperation::SetVertexConstantBuffers);
-        drawContext->VSSetConstantBuffers(0, 1, &cb);
-        MarkBreadcrumb(AcceleratedBreadcrumbOperation::SetPixelConstantBuffers);
-        drawContext->PSSetConstantBuffers(0, 1, &cb);
-
-        const UINT offset = 0;
-        ID3D11Buffer* vb = vertexBuffer.Get();
-        MarkBreadcrumb(AcceleratedBreadcrumbOperation::SetVertexBuffers);
-        drawContext->IASetVertexBuffers(0, 1, &vb, &stride, &offset);
-        MarkBreadcrumb(AcceleratedBreadcrumbOperation::SetIndexBuffer);
-        drawContext->IASetIndexBuffer(indexBuffer.Get(), DXGI_FORMAT_R32_UINT, 0);
-        MarkBreadcrumb(AcceleratedBreadcrumbOperation::SetPrimitiveTopology);
-        drawContext->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-        MarkBreadcrumb(AcceleratedBreadcrumbOperation::SetInputLayout);
-        drawContext->IASetInputLayout(inputLayout);
-
-        MarkBreadcrumb(AcceleratedBreadcrumbOperation::SetSampler);
-        drawContext->PSSetSamplers(0, 1, &sampler);
-
-        MarkBreadcrumb(AcceleratedBreadcrumbOperation::SetVertexShader);
-        drawContext->VSSetShader(vs, nullptr, 0);
-        MarkBreadcrumb(AcceleratedBreadcrumbOperation::SetPixelShader);
-        drawContext->PSSetShader(ps, nullptr, 0);
-
-        MarkBreadcrumb(AcceleratedBreadcrumbOperation::SetBlendState);
-        if (!context_->BindBlend(state.enable_blend)) {
-            SetOperationFailure("blend-state-bind");
-            return false;
+        if (cb != boundState_.constantBuffer) {
+            MarkBreadcrumb(AcceleratedBreadcrumbOperation::SetVertexConstantBuffers);
+            drawContext->VSSetConstantBuffers(0, 1, &cb);
+            MarkBreadcrumb(AcceleratedBreadcrumbOperation::SetPixelConstantBuffers);
+            drawContext->PSSetConstantBuffers(0, 1, &cb);
+            boundState_.constantBuffer = cb;
         }
-        MarkBreadcrumb(AcceleratedBreadcrumbOperation::SetRasterizerState);
-        if (!context_->BindScissor(state.enable_scissor)) {
-            SetOperationFailure("rasterizer-state-bind");
-            return false;
+
+        ID3D11Buffer* vb = vertexBuffer.Get();
+        if (vb != boundState_.vertexBuffer || stride != boundState_.vertexStride) {
+            const UINT offset = 0;
+            MarkBreadcrumb(AcceleratedBreadcrumbOperation::SetVertexBuffers);
+            drawContext->IASetVertexBuffers(0, 1, &vb, &stride, &offset);
+            boundState_.vertexBuffer = vb;
+            boundState_.vertexStride = stride;
+        }
+        ID3D11Buffer* ib = indexBuffer.Get();
+        if (ib != boundState_.indexBuffer) {
+            MarkBreadcrumb(AcceleratedBreadcrumbOperation::SetIndexBuffer);
+            drawContext->IASetIndexBuffer(ib, DXGI_FORMAT_R32_UINT, 0);
+            boundState_.indexBuffer = ib;
+        }
+        if (!boundState_.topologyBound) {
+            MarkBreadcrumb(AcceleratedBreadcrumbOperation::SetPrimitiveTopology);
+            drawContext->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            boundState_.topologyBound = true;
+        }
+        if (inputLayout != boundState_.inputLayout) {
+            MarkBreadcrumb(AcceleratedBreadcrumbOperation::SetInputLayout);
+            drawContext->IASetInputLayout(inputLayout);
+            boundState_.inputLayout = inputLayout;
+        }
+
+        if (sampler != boundState_.sampler) {
+            MarkBreadcrumb(AcceleratedBreadcrumbOperation::SetSampler);
+            drawContext->PSSetSamplers(0, 1, &sampler);
+            boundState_.sampler = sampler;
+        }
+
+        if (vs != boundState_.vs) {
+            MarkBreadcrumb(AcceleratedBreadcrumbOperation::SetVertexShader);
+            drawContext->VSSetShader(vs, nullptr, 0);
+            boundState_.vs = vs;
+        }
+        if (ps != boundState_.ps) {
+            MarkBreadcrumb(AcceleratedBreadcrumbOperation::SetPixelShader);
+            drawContext->PSSetShader(ps, nullptr, 0);
+            boundState_.ps = ps;
+        }
+
+        const int wantBlend = state.enable_blend ? 1 : 0;
+        if (wantBlend != boundState_.blendEnabled) {
+            MarkBreadcrumb(AcceleratedBreadcrumbOperation::SetBlendState);
+            if (!context_->BindBlend(state.enable_blend)) {
+                SetOperationFailure("blend-state-bind");
+                return false;
+            }
+            boundState_.blendEnabled = wantBlend;
+        }
+        const int wantScissor = state.enable_scissor ? 1 : 0;
+        if (wantScissor != boundState_.scissorEnabled) {
+            MarkBreadcrumb(AcceleratedBreadcrumbOperation::SetRasterizerState);
+            if (!context_->BindScissor(state.enable_scissor)) {
+                SetOperationFailure("rasterizer-state-bind");
+                return false;
+            }
+            boundState_.scissorEnabled = wantScissor;
         }
         if (state.enable_scissor) {
             const D3D11_RECT scissor{
                 static_cast<LONG>(state.scissor_rect.left), static_cast<LONG>(state.scissor_rect.top),
                 static_cast<LONG>(state.scissor_rect.right), static_cast<LONG>(state.scissor_rect.bottom)};
-            MarkBreadcrumb(AcceleratedBreadcrumbOperation::SetScissorRects);
-            drawContext->RSSetScissorRects(1, &scissor);
+            if (!boundState_.scissorRectValid || scissor.left != boundState_.scissorRect.left ||
+                scissor.top != boundState_.scissorRect.top || scissor.right != boundState_.scissorRect.right ||
+                scissor.bottom != boundState_.scissorRect.bottom) {
+                MarkBreadcrumb(AcceleratedBreadcrumbOperation::SetScissorRects);
+                drawContext->RSSetScissorRects(1, &scissor);
+                boundState_.scissorRect = scissor;
+                boundState_.scissorRectValid = true;
+            }
         }
 
         MarkBreadcrumb(AcceleratedBreadcrumbOperation::DrawIndexed);
         drawContext->DrawIndexed(indicesCount, indicesOffset, 0);
-        std::lock_guard lock{resourcesMutex_};
-        const auto target = renderTargets_.find(state.render_buffer_id);
-        if (target != renderTargets_.end() && target->second.rtv.Get() == rtv.Get()) target->second.dirty = true;
+        const bool targetSelfResolved =
+            (needResolve0 && state.texture_1_id == targetTextureId) ||
+            (needResolve1 && state.texture_2_id == targetTextureId);
+        if (!targetAlreadyDirty || targetSelfResolved) {
+            std::lock_guard lock{resourcesMutex_};
+            const auto target = renderTargets_.find(state.render_buffer_id);
+            if (target != renderTargets_.end() && target->second.rtv.Get() == rtv.Get()) {
+                MarkRenderTargetDirtyLocked(target->second, state.render_buffer_id);
+            }
+        }
         return true;
     }
 

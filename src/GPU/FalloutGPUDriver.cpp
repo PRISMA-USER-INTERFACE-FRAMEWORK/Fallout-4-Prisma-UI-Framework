@@ -194,7 +194,7 @@ namespace PrismaUI::GPU {
         (void)StageResourceOperation(std::move(operation));
     }
 
-    bool FalloutGPUDriver::ExecuteResourceOperation(const AcceleratedGenerationOperation& operation) {
+    bool FalloutGPUDriver::ExecuteResourceOperation(AcceleratedGenerationOperation& operation) {
         switch (operation.type) {
             case AcceleratedGenerationOperationType::CreateTexture: return ExecuteCreateTexture(operation);
             case AcceleratedGenerationOperationType::UpdateTexture: return ExecuteUpdateTexture(operation);
